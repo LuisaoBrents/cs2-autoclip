@@ -1,0 +1,7 @@
+[Desktop Entry]
+Exec=curl -s -X POST http://127.0.0.1:41234/manual
+Name=Save CS2 Clip
+NoDisplay=true
+StartupNotify=false
+Type=Application
+X-KDE-GlobalAccel-CommandShortcut=true
