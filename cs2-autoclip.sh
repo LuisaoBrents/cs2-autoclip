@@ -30,7 +30,7 @@ load_config_file() {
             fi
             val="${val//\$\{HOME\}/$HOME}"
             val="${val//\$HOME/$HOME}"
-            if [[ "$val" == "~/"* ]]; then
+            if [[ "$val" == \~/* ]]; then
                 val="$HOME/${val#\~/}"
             fi
             if [[ -z "${!key+x}" ]]; then
