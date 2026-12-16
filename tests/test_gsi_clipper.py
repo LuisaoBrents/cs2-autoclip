@@ -4,6 +4,7 @@ import http.client
 import importlib.util
 import json
 import os
+import signal
 import socket
 import tempfile
 import threading
@@ -267,29 +268,39 @@ class TestGSIClipperIntegration(unittest.TestCase):
     def _gsi_payload(
         self,
         *,
+        provider_steamid: str = "76561198000000000",
+        player_steamid: str = "76561198000000000",
+        activity: str = "playing",
         map_name: str = "de_dust2",
+        map_mode: str = "competitive",
         map_phase: str = "live",
         round_num: int = 1,
         round_phase: str = "live",
+        round_bomb: str | None = None,
         round_kills: int = 0,
         round_killhs: int = 0,
+        health: int = 100,
         weapon: str = "weapon_ak47",
+        deaths: int = 0,
         mvps: int = 0,
+        score: int = 10,
         win_team: str | None = None,
     ) -> dict:
         round_info: dict = {"phase": round_phase}
         if win_team is not None:
             round_info["win_team"] = win_team
+        if round_bomb is not None:
+            round_info["bomb"] = round_bomb
         return {
-            "provider": {"steamid": "76561198000000000"},
-            "map": {"name": map_name, "mode": "competitive", "phase": map_phase, "round": round_num},
+            "provider": {"steamid": provider_steamid},
+            "map": {"name": map_name, "mode": map_mode, "phase": map_phase, "round": round_num},
             "round": round_info,
             "player": {
-                "steamid": "76561198000000000",
-                "activity": "playing",
+                "steamid": player_steamid,
+                "activity": activity,
                 "team": "CT",
-                "state": {"health": 100, "round_kills": round_kills, "round_killhs": round_killhs},
-                "match_stats": {"deaths": 0, "mvps": mvps, "score": 10},
+                "state": {"health": health, "round_kills": round_kills, "round_killhs": round_killhs},
+                "match_stats": {"deaths": deaths, "mvps": mvps, "score": score},
                 "weapons": {"weapon_0": {"name": weapon, "state": "active"}},
             },
         }
@@ -338,6 +349,149 @@ class TestGSIClipperIntegration(unittest.TestCase):
         all_clips = sorted(p.name for p in self.clip_dir.glob("*.mp4"))
         self.assertEqual(len(all_clips), 2)
         self.assertTrue(any("_de_dust2_R03_MANUAL.mp4" in name for name in all_clips))
+
+    def test_spectator_and_menu_activity_ignored(self) -> None:
+        self._post("/", self._gsi_payload(player_steamid="76561198999999999", round_kills=4))
+        self._post("/", self._gsi_payload(activity="menu", round_kills=4))
+        time.sleep(0.15)
+        self.assertEqual(list(self.clip_dir.glob("*.mp4")), [])
+
+    def test_deathmatch_streaks_death_reset_and_window_expiry(self) -> None:
+        self.mod.CLIP_DEATHMATCH = True
+        self.mod.DM_STREAK_WINDOW_SEC = 0.2
+
+        # Kill 1 -> no clip yet
+        self._post("/", self._gsi_payload(map_mode="deathmatch", round_kills=1, round_killhs=1, weapon="weapon_ak47"))
+        time.sleep(0.1)
+        self.assertEqual(list(self.clip_dir.glob("*.mp4")), [])
+
+        # Kill 2 within window -> saves DM 2K
+        self._post("/", self._gsi_payload(map_mode="deathmatch", round_kills=2, round_killhs=1, weapon="weapon_deagle"))
+        time.sleep(0.15)
+        clips = sorted(p.name for p in self.clip_dir.glob("*.mp4"))
+        self.assertEqual(len(clips), 1)
+        self.assertIn("_de_dust2_DM_2K_1HS_ak47-deagle.mp4", clips[0])
+
+        # Dying resets DM streak, so next kill starts a fresh streak (1K -> no clip)
+        self._post("/", self._gsi_payload(map_mode="deathmatch", health=0, round_kills=2))
+        self._post("/", self._gsi_payload(map_mode="deathmatch", health=100, round_kills=3, weapon="weapon_awp"))
+        time.sleep(0.1)
+        self.assertEqual(len(list(self.clip_dir.glob("*.mp4"))), 1)
+
+        # Next kill within window completes new 2K streak without deleting previous DM clip
+        self._post("/", self._gsi_payload(map_mode="deathmatch", health=100, round_kills=4, weapon="weapon_awp"))
+        time.sleep(0.15)
+        clips = sorted(p.name for p in self.clip_dir.glob("*.mp4"))
+        self.assertEqual(len(clips), 2)
+
+        # Waiting longer than DM_STREAK_WINDOW_SEC resets streak on next kill
+        time.sleep(0.25)
+        self._post("/", self._gsi_payload(map_mode="deathmatch", health=100, round_kills=5, weapon="weapon_ak47"))
+        time.sleep(0.1)
+        self.assertEqual(len(list(self.clip_dir.glob("*.mp4"))), 2)
+
+    def test_bomb_defuse_own_vs_teammate(self) -> None:
+        self.mod.CLIP_DEFUSES = True
+        self.mod.CLIP_CLUTCHES = False
+
+        # Round 1: teammate defuses (score unchanged) -> ignored
+        self._post("/", self._gsi_payload(round_phase="freezetime", round_num=0, score=10, mvps=0))
+        self._post("/", self._gsi_payload(round_phase="live", round_num=0, score=10, mvps=0, round_bomb="planted"))
+        self._post("/", self._gsi_payload(round_phase="over", round_num=1, score=10, mvps=0, round_bomb="defused", win_team="CT"))
+        time.sleep(0.15)
+        self.assertEqual(list(self.clip_dir.glob("*.mp4")), [])
+
+        # Round 2: player defuses (+2 score) -> DEFUSE clip saved
+        self._post("/", self._gsi_payload(round_phase="freezetime", round_num=1, score=10, mvps=0))
+        self._post("/", self._gsi_payload(round_phase="live", round_num=1, score=10, mvps=0, round_bomb="planted"))
+        self._post("/", self._gsi_payload(round_phase="over", round_num=2, score=12, mvps=0, round_bomb="defused", win_team="CT"))
+        time.sleep(0.15)
+        clips = sorted(p.name for p in self.clip_dir.glob("*.mp4"))
+        self.assertEqual(len(clips), 1)
+        self.assertIn("_de_dust2_R02_DEFUSE.mp4", clips[0])
+
+    def test_death_trigger_suppressed_after_multikill(self) -> None:
+        self.mod.CLIP_DEATHS = True
+        self.mod.DEATH_DELAY_SEC = 0.05
+
+        # Round 1: die with 1 kill -> DEATH clip saved
+        self._post("/", self._gsi_payload(round_phase="freezetime", round_num=0, health=100, deaths=0, round_kills=0))
+        self._post("/", self._gsi_payload(round_phase="live", round_num=0, health=100, deaths=0, round_kills=1))
+        self._post("/", self._gsi_payload(round_phase="live", round_num=0, health=0, deaths=1, round_kills=1))
+        time.sleep(0.15)
+        clips = sorted(p.name for p in self.clip_dir.glob("*.mp4"))
+        self.assertEqual(len(clips), 1)
+        self.assertIn("_de_dust2_R01_1K_DEATH_ak47.mp4", clips[0])
+
+        # Round 2: get 2K then die -> only 2K clip saved, no DEATH clip
+        self._post("/", self._gsi_payload(round_phase="freezetime", round_num=1, health=100, deaths=1, round_kills=0))
+        self._post("/", self._gsi_payload(round_phase="live", round_num=1, health=100, deaths=1, round_kills=2))
+        self._post("/", self._gsi_payload(round_phase="live", round_num=1, health=0, deaths=2, round_kills=2))
+        time.sleep(0.15)
+        clips = sorted(p.name for p in self.clip_dir.glob("*.mp4"))
+        self.assertEqual(len(clips), 2)
+        self.assertTrue(any("_R02_2K_" in name and "DEATH" not in name for name in clips))
+
+    def test_supersede_skipped_when_outside_replay_window(self) -> None:
+        self.mod.REPLAY_SECONDS = 30.0
+        self.mod.SUPERSEDE_MARGIN_SEC = 3.0
+
+        self._post("/", self._gsi_payload(round_phase="freezetime", round_num=2, round_kills=0))
+        self._post("/", self._gsi_payload(round_phase="live", round_num=2, round_kills=2))
+        time.sleep(0.15)
+        self.assertEqual(len(list(self.clip_dir.glob("*.mp4"))), 1)
+
+        # Simulate first kill happening longer ago than REPLAY_SECONDS - SUPERSEDE_MARGIN_SEC
+        with self.mod.state_lock:
+            assert self.mod.round_first_kill_ts is not None
+            self.mod.round_first_kill_ts -= 28.0
+
+        self._post("/", self._gsi_payload(round_phase="live", round_num=2, round_kills=3))
+        time.sleep(0.15)
+        clips = sorted(p.name for p in self.clip_dir.glob("*.mp4"))
+        self.assertEqual(len(clips), 2)
+
+    def test_sigusr1_fallback_and_timer_race_protection(self) -> None:
+        self.mod.IPC_SOCK = None
+        self.mod.GSR_PID = 42424
+
+        other_timer = threading.Timer(60.0, lambda: None)
+        with self.mod.state_lock:
+            self.mod.pending_timer = other_timer
+
+        with mock.patch.object(self.mod.os, "kill") as mock_kill:
+            self.mod.save_replay({"manual": False, "kills": 2})
+            mock_kill.assert_called_once_with(42424, signal.SIGUSR1)
+
+        # pending_timer must NOT be cleared by a different thread
+        with self.mod.state_lock:
+            self.assertIs(self.mod.pending_timer, other_timer)
+            self.mod.pending_timer = None
+
+        # When executed by the active timer thread itself, pending_timer IS cleared
+        with mock.patch.object(self.mod.os, "kill"):
+            with self.mod.state_lock:
+                self.mod.schedule_save({"manual": False, "kills": 2}, delay=0.02)
+                active_timer = self.mod.pending_timer
+            assert active_timer is not None
+            active_timer.join(timeout=2.0)
+            with self.mod.state_lock:
+                self.assertIsNone(self.mod.pending_timer)
+
+    def test_malformed_content_length_and_dm_disabled_no_repeated_reset(self) -> None:
+        # Malformed Content-Length header returns 200 without crashing
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5.0) as sock:
+            sock.sendall(b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: notanumber\r\nConnection: close\r\n\r\n")
+            resp = sock.recv(4096)
+        self.assertIn(b"200 OK", resp)
+
+        # Disabled DM mode should not repeatedly increment session_seq on every tick
+        self.mod.CLIP_DEATHMATCH = False
+        self._post("/", self._gsi_payload(map_mode="deathmatch", round_kills=1))
+        seq_after_first = self.mod.session_seq
+        for kills in (1, 2, 3):
+            self._post("/", self._gsi_payload(map_mode="deathmatch", round_kills=kills))
+        self.assertEqual(self.mod.session_seq, seq_after_first)
 
 
 if __name__ == "__main__":

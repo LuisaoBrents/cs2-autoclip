@@ -2,6 +2,7 @@
 
 Outplayed-style, hands-free highlight clipper for **Counter-Strike 2** natively on **Linux (Wayland & X11)** powered by CS2 Game State Integration (GSI) and [GPU Screen Recorder](https://git.dec05eba.com/gpu-screen-recorder/about/). *(Tested on Arch/CachyOS with KDE Plasma Wayland + NVIDIA; works across Linux Wayland and X11 setups supported by `gpu-screen-recorder`.)*
 
+[![CI](https://github.com/LuisaoBrents/cs2-autoclip/actions/workflows/ci.yml/badge.svg)](https://github.com/LuisaoBrents/cs2-autoclip/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://python.org)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20(Wayland%20%2F%20X11)-FCC624?logo=linux&logoColor=black)](https://kernel.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -69,13 +70,13 @@ flowchart LR
 
 ### Option A: Automated Install (`install.sh`)
 
-1. Clone or copy this repository:
+1. Clone this repository:
    ```bash
-   git clone <your-repo-url> ~/Projects/cs2-autoclip
+   git clone https://github.com/LuisaoBrents/cs2-autoclip.git ~/Projects/cs2-autoclip
    cd ~/Projects/cs2-autoclip
    ```
 
-2. Run the installer:
+2. Run the installer (auto-detects default Steam paths as well as secondary Steam libraries via `libraryfolders.vdf`):
    ```bash
    ./install.sh
    ```
@@ -241,6 +242,8 @@ Logs are written to `~/.local/state/cs2-autoclip/`:
 
 ```text
 cs2-autoclip/
+├── .github/workflows/
+│   └── ci.yml                              # GitHub Actions syntax, lint, and test workflow
 ├── cs2-autoclip.sh                         # Steam launch wrapper managing GSR + GSI lifecycle
 ├── cs2-gsi-clipper.py                      # HTTP GSI listener, IPC client, renamer, and pruner
 ├── install.sh                              # Automated installer / uninstaller

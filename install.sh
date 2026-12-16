@@ -60,17 +60,31 @@ while [[ $# -gt 0 ]]; do
 done
 
 detect_cs2_cfg_dir() {
-    local candidates=(
-        "$HOME/.local/share/Steam/steamapps/common/Counter-Strike Global Offensive/game/csgo/cfg"
-        "$HOME/.steam/steam/steamapps/common/Counter-Strike Global Offensive/game/csgo/cfg"
-        "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Counter-Strike Global Offensive/game/csgo/cfg"
+    local steam_roots=(
+        "$HOME/.local/share/Steam"
+        "$HOME/.steam/steam"
+        "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"
     )
-    local candidate
-    for candidate in "${candidates[@]}"; do
+    local root candidate vdf lib_path
+    for root in "${steam_roots[@]}"; do
+        candidate="$root/steamapps/common/Counter-Strike Global Offensive/game/csgo/cfg"
         if [[ -d "$candidate" ]]; then
             printf '%s\n' "$candidate"
             return 0
         fi
+    done
+
+    for root in "${steam_roots[@]}"; do
+        vdf="$root/steamapps/libraryfolders.vdf"
+        [[ -f "$vdf" ]] || continue
+        while IFS= read -r lib_path; do
+            lib_path="${lib_path//\\\\/\\}"
+            candidate="$lib_path/steamapps/common/Counter-Strike Global Offensive/game/csgo/cfg"
+            if [[ -d "$candidate" ]]; then
+                printf '%s\n' "$candidate"
+                return 0
+            fi
+        done < <(grep -oE '"path"[[:space:]]+"[^"]+"' "$vdf" | sed -E 's/^"path"[[:space:]]+"(.*)"$/\1/' || true)
     done
     return 1
 }
@@ -103,6 +117,9 @@ if ! command -v gpu-screen-recorder >/dev/null 2>&1; then
 fi
 if ! command -v python3 >/dev/null 2>&1; then
     echo "WARNING: 'python3' not found in PATH. The GSI listener requires Python 3.10+." >&2
+elif ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'; then
+    py_ver="$(python3 --version 2>&1 || echo "unknown")"
+    echo "WARNING: $py_ver found, but Python 3.10+ is required for cs2-gsi-clipper.py." >&2
 fi
 if ! command -v notify-send >/dev/null 2>&1; then
     echo "NOTE: 'notify-send' not found in PATH. Desktop notifications will be skipped (optional)."

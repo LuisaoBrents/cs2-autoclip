@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ $# -eq 0 ]]; then
+    echo "Usage: $0 <command...>" >&2
+    echo "Example (Steam Launch Options): $0 %command%" >&2
+    exit 1
+fi
+
 # --- Configuration (override via environment variables if desired) ---
 CLIP_DIR="${CS2_AUTOCLIP_CLIP_DIR:-$HOME/Videos/CS2-Clips}"
 LOG_DIR="${CS2_AUTOCLIP_LOG_DIR:-$HOME/.local/state/cs2-autoclip}"

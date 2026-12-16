@@ -346,7 +346,8 @@ def save_replay(meta: dict) -> None:
     global pending_timer, last_saved_highlight
     if not meta.get("manual"):
         with state_lock:
-            pending_timer = None
+            if pending_timer is threading.current_thread():
+                pending_timer = None
 
     with save_lock:
         saved_path = _save_via_ipc()
@@ -443,7 +444,10 @@ class GSIHandler(BaseHTTPRequestHandler):
         global prev_health, prev_round_bomb
         global dm_streak_kills, dm_streak_hs, dm_last_kill_ts, dm_first_kill_ts
 
-        length = int(self.headers.get("Content-Length", 0))
+        try:
+            length = max(0, int(self.headers.get("Content-Length", 0)))
+        except ValueError:
+            length = 0
         body = self.rfile.read(length) if length > 0 else b""
         self.send_response(200)
         self.end_headers()
@@ -528,7 +532,8 @@ class GSIHandler(BaseHTTPRequestHandler):
             is_dm = current_map_mode == "deathmatch"
             if is_dm:
                 if not CLIP_DEATHMATCH:
-                    _reset_dm_streak()
+                    if dm_streak_kills or dm_first_kill_ts is not None:
+                        _reset_dm_streak()
                     last_round_kills = round_kills
                     last_round_killhs = round_killhs
                     return
