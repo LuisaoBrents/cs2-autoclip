@@ -55,14 +55,14 @@ When Steam launches CS2, `cs2-autoclip.sh` starts `gpu-screen-recorder` (rolling
 ```mermaid
 flowchart LR
     Steam["Steam Launch Options<br/>cs2-autoclip.sh %command%"] --> Wrapper["cs2-autoclip.sh<br/>(unsets Steam LD_PRELOAD/LD_LIBRARY_PATH)"]
-    Wrapper -->|Starts & traps cleanup| GSR["gpu-screen-recorder<br/>(rolling 30s MP4/AAC replay buffer)"]
+    Wrapper -->|"Starts & traps cleanup"| GSR["gpu-screen-recorder<br/>(rolling 30s MP4/AAC replay buffer)"]
     Wrapper -->|Starts| GSI["cs2-gsi-clipper.py<br/>HTTP server 127.0.0.1:41234"]
     Wrapper -->|Executes| CS2["Counter-Strike 2"]
     CS2 -->|GSI JSON POST| GSI
     Hotkey["Global Hotkey<br/>POST /manual"] -->|HTTP POST| GSI
-    GSI -->|Unix IPC socket: save-replay<br/>(SIGUSR1 fallback)| GSR
-    GSR -->|Writes .mp4| Clips["~/Videos/CS2-Clips/<br/>metadata-named & pruned"]
-    GSI -->|Renames, supersedes, prunes| Clips
+    GSI -->|"Unix IPC: save-replay (SIGUSR1 fallback)"| GSR
+    GSR -->|"Writes .mp4"| Clips["~/Videos/CS2-Clips/<br/>metadata-named & pruned"]
+    GSI -->|"Renames, supersedes, prunes"| Clips
     GSI -->|notify-send| Notify["Desktop Notification"]
 ```
 
