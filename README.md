@@ -1,6 +1,6 @@
 # CS2 AutoClip (`cs2-autoclip`)
 
-Automatic highlight clipper for **Counter-Strike 2** on **Linux (Wayland & X11)** powered by CS2 Game State Integration (GSI) and [GPU Screen Recorder](https://git.dec05eba.com/gpu-screen-recorder/about/).
+Outplayed-style, hands-free highlight clipper for **Counter-Strike 2** natively on **Linux (Wayland & X11)** powered by CS2 Game State Integration (GSI) and [GPU Screen Recorder](https://git.dec05eba.com/gpu-screen-recorder/about/). *(Tested on Arch/CachyOS with KDE Plasma Wayland + NVIDIA; works across Linux Wayland and X11 setups supported by `gpu-screen-recorder`.)*
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://python.org)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20(Wayland%20%2F%20X11)-FCC624?logo=linux&logoColor=black)](https://kernel.org)
@@ -36,14 +36,16 @@ flowchart LR
 
 ## Key Features
 
+- **Zero Disk Wear While Idling**: `gpu-screen-recorder` keeps the rolling 30-second replay buffer in memory using hardware video encoding (NVENC / VAAPI / AMF) and only writes to disk when a highlight is triggered (`-v no` also suppresses per-second FPS spam in `gsr.log`).
 - **Automatic Multi-Kill Detection**: Triggers on `>= 2` kills in a round (configurable via `CS2_AUTOCLIP_MIN_KILLS`) with a post-kill debounce (`3s` default) so rapid multi-kills land in a single clip.
-- **Clutch / Alive MVP Detection**: Automatically clips rounds where you win while alive and earn the round MVP (enabled by default).
-- **Optional Triggers**: Configurable support for **Deathmatch streaks** (`CS2_AUTOCLIP_DM`), **bomb defuses** verified by objective score/MVP gain (`CS2_AUTOCLIP_DEFUSES`), **deaths** (`CS2_AUTOCLIP_DEATHS`), and **warmup** (`CS2_AUTOCLIP_WARMUP`).
-- **Manual Hotkey Endpoint**: Send `POST http://127.0.0.1:41234/manual` at any moment to save the current replay buffer tagged with map and round metadata.
-- **Smart Clip Superseding**: If you get a `2K` clip and then turn it into a `3K` or `MVP` within the same replay buffer window (`REPLAY_SECONDS - 3s` margin), the partial clip is automatically replaced so you don't keep redundant duplicates.
+- **Clutch / Alive MVP Detection**: Automatically clips rounds where you win while alive and earn the round MVP (enabled by default). *(Note: Valve omits `allplayers` in live CS2 GSI payloads, so `CLIP_CLUTCHES` uses live round-win MVP while alive rather than exact 1vX enemy counts.)*
+- **Spectator & Warmup Safe**: Ignores teammates while spectating (`player.steamid != provider.steamid`) and skips warmup (`map.phase == "warmup"`) by default.
+- **Optional Triggers**: Configurable support for **Deathmatch streaks** (`CS2_AUTOCLIP_DM`, disabled by default so long DM sessions don't fill your drive), **bomb defuses** verified by objective score/MVP gain (`CS2_AUTOCLIP_DEFUSES`), **deaths** (`CS2_AUTOCLIP_DEATHS`), and **warmup** (`CS2_AUTOCLIP_WARMUP`).
+- **Manual Hotkey Endpoint**: Send `POST http://127.0.0.1:41234/manual` at any moment to save the current replay buffer tagged with map and round metadata (works in Deathmatch too).
+- **Smart Clip Superseding**: If a `2K` clip is followed shortly by a `3K`/`4K`/`ACE` (or `DEFUSE`/`MVP`) in the same round or DM streak and all kills still fit inside the replay buffer (`REPLAY_SECONDS - 3s` lead-in margin), the earlier partial clip is automatically deleted so only the upgraded clip remains; if kills are spread farther apart, both clips are kept.
 - **Rich Filename Metadata**: Clips are automatically renamed using timestamp, map, round/DM mode, kill count (`ACE` on 5K+), event type, headshot count, and up to 3 active weapons used.
-- **Automatic Storage Quota Pruning**: Caps `~/Videos/CS2-Clips` at `20 GB` by default (`CS2_AUTOCLIP_MAX_GB`), deleting the oldest `.mp4` files automatically when exceeded.
-- **Steam Runtime Isolation & Clean Shutdown**: Unsets Steam's `LD_PRELOAD` and `LD_LIBRARY_PATH` when launching system tools, and traps `EXIT`/`INT`/`TERM` so background recorder processes terminate cleanly when CS2 closes.
+- **Automatic Storage Quota Pruning**: Checks `~/Videos/CS2-Clips` at startup and after every save, deleting the oldest `.mp4` files automatically when total size exceeds `20 GB` by default (`CS2_AUTOCLIP_MAX_GB`).
+- **Steam Runtime Isolation & Clean Shutdown**: Unsets Steam's `LD_PRELOAD` and `LD_LIBRARY_PATH` when launching system tools, traps `EXIT`/`INT`/`TERM` so background recorder processes terminate cleanly when CS2 closes, and launches CS2 normally with a logged warning if `gpu-screen-recorder` is missing.
 - **Zero External Python Dependencies**: Uses only the Python 3 standard library.
 
 ---
@@ -51,7 +53,11 @@ flowchart LR
 ## Requirements
 
 - **OS**: Linux (Wayland or X11)
-- **Recorder**: [`gpu-screen-recorder`](https://git.dec05eba.com/gpu-screen-recorder/about/) (must support `-ipc`, `-r` replay buffer, and `screen` / monitor capture)
+- **Recorder**: [`gpu-screen-recorder`](https://git.dec05eba.com/gpu-screen-recorder/about/) (must support `-ipc`, `-r` replay buffer, and `screen` / monitor capture). On Arch / CachyOS:
+  ```bash
+  sudo pacman -S gpu-screen-recorder
+  ```
+  *(Optional: `gpu-screen-recorder-notification` if you also want ShadowPlay-style on-screen overlays in addition to standard desktop notifications.)*
 - **Python**: Python 3.10+
 - **Optional**:
   - `notify-send` (`libnotify`) for desktop toast notifications
@@ -91,6 +97,10 @@ flowchart LR
    /home/<USER>/.local/bin/cs2-autoclip.sh game-performance %command% -novid
    ```
 
+   **Notes on Steam Launch Options:**
+   - The installer does not edit Steam's `localconfig.vdf` automatically because Steam can overwrite it while running or during Steam Cloud sync.
+   - Inside `cs2-autoclip.sh`, `env -u LD_PRELOAD -u LD_LIBRARY_PATH` isolates `gpu-screen-recorder` and `cs2-gsi-clipper.py` from Steam's overlay/runtime libraries while keeping the full Steam environment for CS2. A single harmless `ld.so` `ELFCLASS32` warning (`gameoverlayrenderer.so`) may appear on line 1 of `gsr.log` and `gsi.log` because `/usr/bin/env` starts before unsetting `LD_PRELOAD`.
+
 ### Option B: Manual Reproduction
 
 If you want to set everything up manually without `install.sh`:
@@ -107,11 +117,17 @@ If you want to set everything up manually without `install.sh`:
    - Legacy `~/.steam`: `~/.steam/steam/steamapps/common/Counter-Strike Global Offensive/game/csgo/cfg/`
    - Flatpak Steam: `~/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Counter-Strike Global Offensive/game/csgo/cfg/`
 3. **Configure Steam Launch Options** for Counter-Strike 2 as shown above.
-4. *(Optional)* **Bind a manual clip hotkey**:
-   - **KDE Plasma**: Run `./install.sh --install-hotkey-entry` (or copy `config/cs2-autoclip-manual.desktop` to `~/.local/share/applications/`), then assign a shortcut to **Save CS2 Clip** in **System Settings -> Keyboard -> Shortcuts**.
-   - **GNOME / Sway / Hyprland / i3**: Bind any key combination to run:
+4. *(Optional)* **Bind a manual clip hotkey** (e.g. `Shift+F12`):
+   - **KDE Plasma**:
+     - Run `./install.sh --install-hotkey-entry` (or copy `config/cs2-autoclip-manual.desktop` to `~/.local/share/applications/`), then assign a shortcut to **Save CS2 Clip** in **System Settings -> Keyboard -> Shortcuts**.
+     - Or go to **System Settings -> Keyboard -> Shortcuts -> Add New -> Command or Script...** and bind your shortcut to:
+       ```bash
+       curl -s -X POST http://127.0.0.1:41234/manual
+       ```
+   - **GNOME / Sway / Hyprland / i3**: Bind any key combination to run `curl -s -X POST http://127.0.0.1:41234/manual`.
+   - **Direct GSR fallback** *(works even without the Python GSI listener, saves as `Replay_YYYY-MM-DD_HH-MM-SS.mp4`)*:
      ```bash
-     curl -s -X POST http://127.0.0.1:41234/manual
+     pkill -SIGUSR1 -f "(^|/)gpu-screen-recorder"
      ```
 
 ---
@@ -167,11 +183,14 @@ Saved clips are renamed automatically using the following pattern:
 
 Weapon tokens strip `weapon_` and normalize long names (`m4a1_silencer` -> `m4a1s`, `usp_silencer` -> `usps`, `cz75a` -> `cz75`), keeping up to 3 distinct weapons per highlight.
 
-Examples of generated filenames:
-- `2026-12-14_19-49-17_de_dust2_R02_3K_MVP_2HS_xm1014-deagle.mp4`
-- `2026-12-04_16-41-01_de_nuke_R05_3K_3HS_awp-knife_css.mp4`
-- `2026-12-14_20-01-35_de_dust2_R12_1K_MVP_1HS_deagle.mp4`
-- `2026-12-14_21-10-05_de_mirage_R08_MANUAL.mp4`
+Examples of generated filenames across all trigger types:
+- **Round highlight:** `2026-12-14_19-49-17_de_dust2_R02_3K_MVP_2HS_xm1014-deagle.mp4`
+- **Ace round:** `2026-11-25_23-05-44_de_inferno_R07_5K_ACE_3HS_m4a1s-deagle.mp4`
+- **Clutch / alive MVP round win:** `2026-12-14_20-01-35_de_dust2_R12_1K_MVP_1HS_deagle.mp4`
+- **Bomb defuse (when enabled):** `2026-11-25_23-10-05_de_ancient_R09_DEFUSE.mp4`
+- **Death clip (when enabled):** `2026-11-25_23-08-12_de_mirage_R03_1K_DEATH_ak47.mp4`
+- **Deathmatch streak (when enabled):** `2026-11-25_23-12-01_de_dust2_DM_3K_1HS_awp.mp4`
+- **Manual hotkey (`/manual`):** `2026-12-14_21-10-05_de_mirage_R08_MANUAL.mp4`
 
 ---
 
@@ -180,6 +199,12 @@ Examples of generated filenames:
 Logs are written to `~/.local/state/cs2-autoclip/`:
 - `gsr.log`: Output from `gpu-screen-recorder` (GPU/DRM device selection, encoder messages, warnings).
 - `gsi.log`: Startup config summary, saved clip paths, superseded clips, pruned clips, and IPC errors.
+
+### Quick In-Game Test
+
+1. Launch CS2 from Steam.
+2. Start **Practice with Bots** (Competitive or Casual mode; Deathmatch auto-clipping is off by default unless `CS2_AUTOCLIP_DM=1`) and get a `2K` (or temporarily launch with `CS2_AUTOCLIP_MIN_KILLS=1`).
+3. Wait 3 seconds—you should receive a **CS2 AutoClip** desktop notification and find a metadata-named `.mp4` inside `~/Videos/CS2-Clips/`.
 
 ### Quick Checks
 
@@ -195,11 +220,20 @@ Logs are written to `~/.local/state/cs2-autoclip/`:
   ```bash
   curl -i -X POST http://127.0.0.1:41234/manual
   ```
+- **KMS/DRM permission errors on Wayland**: If `gsr.log` reports a KMS/DRM permission error, grant `CAP_SYS_ADMIN` to `gsr-kms-server`:
+  ```bash
+  sudo setcap cap_sys_admin+ep /usr/bin/gsr-kms-server
+  ```
 - **GSI not firing**: Ensure `gamestate_integration_autoclip.cfg` is inside `game/csgo/cfg/` (not the legacy `csgo/cfg/` folder) and uses port `41234`.
 - **Running unit tests**:
   ```bash
   python3 -m unittest discover -s tests -v
   ```
+
+### How to Disable or Uninstall
+
+- **Temporarily disable**: Remove `/home/<USER>/.local/bin/cs2-autoclip.sh` from your CS2 Steam Launch Options (keeping `%command%` and any other flags/wrappers).
+- **Fully uninstall**: Run `./install.sh --uninstall` from the repository directory and remove `cs2-autoclip.sh` from your CS2 Steam Launch Options.
 
 ---
 
