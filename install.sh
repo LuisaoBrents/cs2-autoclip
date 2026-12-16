@@ -4,11 +4,19 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
 APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+USER_CONFIG="${CS2_AUTOCLIP_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/cs2-autoclip/config.env}"
+
+STEAM_ROOTS=(
+    "$HOME/.local/share/Steam"
+    "$HOME/.steam/steam"
+    "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"
+)
 
 MODE="symlink"
 CS2_CFG_DIR=""
 INSTALL_HOTKEY=0
 UNINSTALL=0
+CHECK_ONLY=0
 
 usage() {
     cat <<'EOF'
@@ -20,6 +28,7 @@ Options:
   --copy                  Copy scripts to ~/.local/bin instead of symlinking (default: symlink)
   --cs2-cfg-dir <path>    Explicitly set CS2's game/csgo/cfg directory
   --install-hotkey-entry  Also install cs2-autoclip-manual.desktop to ~/.local/share/applications/
+  --check                 Run health diagnostics without modifying any files
   --uninstall             Remove installed scripts, GSI config, and desktop hotkey entry
   -h, --help              Show this help message and exit
 EOF
@@ -43,6 +52,10 @@ while [[ $# -gt 0 ]]; do
             INSTALL_HOTKEY=1
             shift
             ;;
+        --check)
+            CHECK_ONLY=1
+            shift
+            ;;
         --uninstall)
             UNINSTALL=1
             shift
@@ -60,13 +73,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 detect_cs2_cfg_dir() {
-    local steam_roots=(
-        "$HOME/.local/share/Steam"
-        "$HOME/.steam/steam"
-        "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"
-    )
     local root candidate vdf lib_path
-    for root in "${steam_roots[@]}"; do
+    for root in "${STEAM_ROOTS[@]}"; do
         candidate="$root/steamapps/common/Counter-Strike Global Offensive/game/csgo/cfg"
         if [[ -d "$candidate" ]]; then
             printf '%s\n' "$candidate"
@@ -74,7 +82,7 @@ detect_cs2_cfg_dir() {
         fi
     done
 
-    for root in "${steam_roots[@]}"; do
+    for root in "${STEAM_ROOTS[@]}"; do
         vdf="$root/steamapps/libraryfolders.vdf"
         [[ -f "$vdf" ]] || continue
         while IFS= read -r lib_path; do
@@ -88,6 +96,133 @@ detect_cs2_cfg_dir() {
     done
     return 1
 }
+
+run_doctor() {
+    local has_failures=0
+    local cfg_dir="${1:-}"
+    local gsr_help="" getcap_bin="" caps="" py_ver=""
+    local vdf_found=0 launch_configured=0 root vdf
+
+    echo ""
+    echo "=== CS2 AutoClip Health Check ==="
+
+    # 1. gpu-screen-recorder + -ipc support
+    if command -v gpu-screen-recorder >/dev/null 2>&1; then
+        gsr_help="$(gpu-screen-recorder --help 2>&1 || true)"
+        if [[ "$gsr_help" == *"-ipc"* ]]; then
+            echo "[OK]   gpu-screen-recorder found with -ipc support"
+        else
+            echo "[WARN] gpu-screen-recorder found, but -ipc flag was not detected in --help"
+        fi
+    else
+        echo "[FAIL] gpu-screen-recorder not found in PATH"
+        has_failures=1
+    fi
+
+    # 2. Wayland KMS capabilities
+    if [[ -e /usr/bin/gsr-kms-server ]]; then
+        if command -v getcap >/dev/null 2>&1; then
+            getcap_bin="getcap"
+        elif [[ -x /usr/sbin/getcap ]]; then
+            getcap_bin="/usr/sbin/getcap"
+        fi
+        if [[ -n "$getcap_bin" ]]; then
+            caps="$("$getcap_bin" /usr/bin/gsr-kms-server 2>/dev/null || true)"
+            if [[ "$caps" == *"cap_sys_admin"* ]]; then
+                echo "[OK]   /usr/bin/gsr-kms-server has cap_sys_admin"
+            else
+                echo "[WARN] /usr/bin/gsr-kms-server lacks cap_sys_admin (Wayland capture may fail)."
+                echo "       Fix: sudo setcap cap_sys_admin+ep /usr/bin/gsr-kms-server"
+            fi
+        else
+            echo "[INFO] getcap not found; skipping /usr/bin/gsr-kms-server capability check"
+        fi
+    fi
+
+    # 3. Python 3.10+
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "[FAIL] python3 not found in PATH (Python 3.10+ required)"
+        has_failures=1
+    elif python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'; then
+        py_ver="$(python3 --version 2>&1 || echo "Python 3.10+")"
+        echo "[OK]   $py_ver"
+    else
+        py_ver="$(python3 --version 2>&1 || echo "unknown")"
+        echo "[FAIL] $py_ver found, but Python 3.10+ is required"
+        has_failures=1
+    fi
+
+    # 4. Optional tools
+    if command -v notify-send >/dev/null 2>&1; then
+        echo "[OK]   notify-send available (desktop notifications enabled)"
+    else
+        echo "[INFO] notify-send not found (desktop notifications will be skipped)"
+    fi
+    if command -v curl >/dev/null 2>&1; then
+        echo "[OK]   curl available (manual hotkey endpoint supported)"
+    else
+        echo "[INFO] curl not found (optional; needed for /manual hotkey)"
+    fi
+
+    # 5. Installed scripts
+    if [[ -x "$BIN_DIR/cs2-autoclip.sh" && -x "$BIN_DIR/cs2-gsi-clipper.py" ]]; then
+        echo "[OK]   Scripts installed and executable in $BIN_DIR"
+    else
+        echo "[FAIL] Scripts missing or not executable in $BIN_DIR"
+        has_failures=1
+    fi
+
+    # 6. CS2 GSI config
+    if [[ -z "$cfg_dir" ]]; then
+        cfg_dir="$(detect_cs2_cfg_dir || true)"
+    fi
+    if [[ -n "$cfg_dir" && -f "$cfg_dir/gamestate_integration_autoclip.cfg" ]]; then
+        echo "[OK]   GSI config present: $cfg_dir/gamestate_integration_autoclip.cfg"
+    elif [[ -n "$cfg_dir" ]]; then
+        echo "[FAIL] GSI config missing in $cfg_dir"
+        has_failures=1
+    else
+        echo "[FAIL] CS2 game/csgo/cfg directory not detected (pass --cs2-cfg-dir <path>)"
+        has_failures=1
+    fi
+
+    # 7. Read-only check of Steam Launch Options in localconfig.vdf
+    shopt -s nullglob
+    for root in "${STEAM_ROOTS[@]}"; do
+        for vdf in "$root"/userdata/*/config/localconfig.vdf; do
+            vdf_found=1
+            if grep -q "cs2-autoclip.sh" "$vdf" 2>/dev/null; then
+                launch_configured=1
+            fi
+        done
+    done
+    shopt -u nullglob
+
+    if [[ "$launch_configured" -eq 1 ]]; then
+        echo "[OK]   Steam Launch Options reference cs2-autoclip.sh"
+    elif [[ "$vdf_found" -eq 1 ]]; then
+        echo "[ACTION NEEDED] Steam Launch Options do not reference cs2-autoclip.sh yet."
+        echo "       Set Steam -> CS2 -> Properties -> Launch Options to:"
+        echo "       $BIN_DIR/cs2-autoclip.sh %command%"
+    else
+        echo "[INFO] Steam localconfig.vdf not found; ensure CS2 Launch Options include:"
+        echo "       $BIN_DIR/cs2-autoclip.sh %command%"
+    fi
+
+    # 8. Optional user config file
+    if [[ -f "$USER_CONFIG" ]]; then
+        echo "[OK]   User config loaded from $USER_CONFIG"
+    else
+        echo "[INFO] Using built-in defaults (optional user config: $USER_CONFIG)"
+    fi
+
+    return "$has_failures"
+}
+
+if [[ "$CHECK_ONLY" -eq 1 ]]; then
+    run_doctor "$CS2_CFG_DIR"
+    exit $?
+fi
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
     echo "Uninstalling CS2 AutoClip..."
@@ -108,24 +243,6 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
     fi
     echo "Uninstall complete."
     exit 0
-fi
-
-# Check prerequisites (warn clearly if missing, but continue installing files)
-echo "Checking prerequisites..."
-if ! command -v gpu-screen-recorder >/dev/null 2>&1; then
-    echo "WARNING: 'gpu-screen-recorder' not found in PATH. Auto-clipping will not record until it is installed." >&2
-fi
-if ! command -v python3 >/dev/null 2>&1; then
-    echo "WARNING: 'python3' not found in PATH. The GSI listener requires Python 3.10+." >&2
-elif ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'; then
-    py_ver="$(python3 --version 2>&1 || echo "unknown")"
-    echo "WARNING: $py_ver found, but Python 3.10+ is required for cs2-gsi-clipper.py." >&2
-fi
-if ! command -v notify-send >/dev/null 2>&1; then
-    echo "NOTE: 'notify-send' not found in PATH. Desktop notifications will be skipped (optional)."
-fi
-if ! command -v curl >/dev/null 2>&1; then
-    echo "NOTE: 'curl' not found in PATH. Needed only for the manual clip hotkey trigger (optional)."
 fi
 
 mkdir -p "$BIN_DIR"
@@ -171,15 +288,12 @@ if [[ "$INSTALL_HOTKEY" -eq 1 ]]; then
     echo "Installed desktop hotkey entry to: $APPS_DIR/cs2-autoclip-manual.desktop"
 fi
 
+run_doctor "$CS2_CFG_DIR" || true
+
 cat <<EOF
 
 Installation complete!
-
-Next step: Set your Counter-Strike 2 Launch Options in Steam:
-  Steam -> Counter-Strike 2 -> Properties -> General -> Launch Options:
-
-    $BIN_DIR/cs2-autoclip.sh %command%
-
-(If you already use wrappers like gamemoderun or game-performance, place them after cs2-autoclip.sh, e.g.:
-  $BIN_DIR/cs2-autoclip.sh game-performance %command% -novid)
+Tip: To customize settings without editing scripts or Launch Options, copy:
+  mkdir -p "$(dirname "$USER_CONFIG")"
+  cp "$REPO_DIR/config/config.env.example" "$USER_CONFIG"
 EOF

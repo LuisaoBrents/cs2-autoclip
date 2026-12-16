@@ -29,12 +29,19 @@ jobs:
       - name: Run ShellCheck
         run: shellcheck cs2-autoclip.sh install.sh
 
-      - name: Smoke-test wrapper usage guard
+      - name: Smoke-test wrapper usage guard and config.env
         run: |
           if ./cs2-autoclip.sh; then
             echo "Expected cs2-autoclip.sh with no arguments to exit non-zero"
             exit 1
           fi
+          ./install.sh --help >/dev/null
+          tmp_cfg=$(mktemp)
+          printf 'CS2_AUTOCLIP_REPLAY_SEC=45\nCS2_AUTOCLIP_CLIP_DIR="%s"\n' '$HOME/test-clips' > "$tmp_cfg"
+          tmp_log=$(mktemp -d)
+          CS2_AUTOCLIP_CONFIG="$tmp_cfg" CS2_AUTOCLIP_LOG_DIR="$tmp_log" CS2_AUTOCLIP_REPLAY_SEC=55 PATH="/usr/bin:/bin" /bin/bash ./cs2-autoclip.sh /bin/true
+          grep -q "gpu-screen-recorder not found" "$tmp_log/gsr.log"
+          rm -rf "$tmp_cfg" "$tmp_log"
 
       - name: Compile-check Python script
         run: python3 -m py_compile cs2-gsi-clipper.py

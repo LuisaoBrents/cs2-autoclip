@@ -35,7 +35,9 @@ class TestGSIClipperHelpers(unittest.TestCase):
             ("weapon_usp_silencer", "usps"),
             ("weapon_cz75a", "cz75"),
             ("weapon_ak47", "ak47"),
-            ("weapon_knife_css", "knife_css"),
+            ("weapon_knife_css", "knife"),
+            ("weapon_knife_karambit", "knife"),
+            ("weapon_bayonet", "knife"),
         ]
         for raw, expected in cases:
             player = {
@@ -281,6 +283,7 @@ class TestGSIClipperIntegration(unittest.TestCase):
         round_killhs: int = 0,
         health: int = 100,
         weapon: str = "weapon_ak47",
+        weapons: dict | None = None,
         deaths: int = 0,
         mvps: int = 0,
         score: int = 10,
@@ -301,7 +304,7 @@ class TestGSIClipperIntegration(unittest.TestCase):
                 "team": "CT",
                 "state": {"health": health, "round_kills": round_kills, "round_killhs": round_killhs},
                 "match_stats": {"deaths": deaths, "mvps": mvps, "score": score},
-                "weapons": {"weapon_0": {"name": weapon, "state": "active"}},
+                "weapons": weapons if weapons is not None else {"weapon_0": {"name": weapon, "state": "active"}},
             },
         }
 
@@ -325,7 +328,8 @@ class TestGSIClipperIntegration(unittest.TestCase):
         self.assertEqual(len(clips_after_3k), 1)
         self.assertIn("_de_dust2_R03_3K_2HS_usps-ak47.mp4", clips_after_3k[0])
 
-        # 3. Round ends with alive MVP -> supersedes 3K clip with 3K_MVP clip
+        # 3. Round ends with alive MVP (no new kills) -> tags existing 3K clip in-place with zero extra IPC saves
+        ipc_count_before_mvp = len(self.ipc_server.saved_requests)
         self._post(
             "/",
             self._gsi_payload(
@@ -342,6 +346,7 @@ class TestGSIClipperIntegration(unittest.TestCase):
         clips_after_mvp = sorted(p.name for p in self.clip_dir.glob("*.mp4"))
         self.assertEqual(len(clips_after_mvp), 1)
         self.assertIn("_de_dust2_R03_3K_MVP_2HS_usps-ak47.mp4", clips_after_mvp[0])
+        self.assertEqual(len(self.ipc_server.saved_requests), ipc_count_before_mvp)
 
         # 4. Manual clip trigger saves an additional MANUAL clip
         self._post("/manual")
@@ -441,10 +446,13 @@ class TestGSIClipperIntegration(unittest.TestCase):
         time.sleep(0.15)
         self.assertEqual(len(list(self.clip_dir.glob("*.mp4"))), 1)
 
-        # Simulate first kill happening longer ago than REPLAY_SECONDS - SUPERSEDE_MARGIN_SEC
+        # Simulate first kill & saved highlight coverage happening longer ago than REPLAY_SECONDS - SUPERSEDE_MARGIN_SEC
         with self.mod.state_lock:
             assert self.mod.round_first_kill_ts is not None
             self.mod.round_first_kill_ts -= 28.0
+            self.mod.round_kill_timestamps = [ts - 28.0 for ts in self.mod.round_kill_timestamps]
+            assert self.mod.last_saved_highlight is not None
+            self.mod.last_saved_highlight["covered_first_kill_ts"] -= 28.0
 
         self._post("/", self._gsi_payload(round_phase="live", round_num=2, round_kills=3))
         time.sleep(0.15)
@@ -492,6 +500,162 @@ class TestGSIClipperIntegration(unittest.TestCase):
         for kills in (1, 2, 3):
             self._post("/", self._gsi_payload(map_mode="deathmatch", round_kills=kills))
         self.assertEqual(self.mod.session_seq, seq_after_first)
+
+    def test_quick_switch_awp_to_knife_and_pistol_attributed_correctly(self) -> None:
+        # Start round holding AWP (5 bullets) and USP (12 bullets)
+        self._post("/", self._gsi_payload(round_phase="freezetime", round_num=4, round_kills=0))
+        self._post(
+            "/",
+            self._gsi_payload(
+                round_phase="live",
+                round_num=4,
+                round_kills=0,
+                weapons={
+                    "weapon_0": {"name": "weapon_knife_css", "state": "holstered"},
+                    "weapon_1": {"name": "weapon_usp_silencer", "state": "holstered", "ammo_clip": 12},
+                    "weapon_2": {"name": "weapon_awp", "state": "active", "ammo_clip": 5},
+                },
+            ),
+        )
+        # Kill 1: AWP shot drops ammo 5->4 and player already quick-switched to knife_css
+        self._post(
+            "/",
+            self._gsi_payload(
+                round_phase="live",
+                round_num=4,
+                round_kills=1,
+                weapons={
+                    "weapon_0": {"name": "weapon_knife_css", "state": "active"},
+                    "weapon_1": {"name": "weapon_usp_silencer", "state": "holstered", "ammo_clip": 12},
+                    "weapon_2": {"name": "weapon_awp", "state": "holstered", "ammo_clip": 4},
+                },
+            ),
+        )
+        # Player switches to USP, shoots headshot and quick-switches to knife_css (even without ammo_clip change on same tick)
+        self._post(
+            "/",
+            self._gsi_payload(
+                round_phase="live",
+                round_num=4,
+                round_kills=1,
+                weapons={
+                    "weapon_0": {"name": "weapon_knife_css", "state": "holstered"},
+                    "weapon_1": {"name": "weapon_usp_silencer", "state": "active", "ammo_clip": 12},
+                    "weapon_2": {"name": "weapon_awp", "state": "holstered", "ammo_clip": 4},
+                },
+            ),
+        )
+        self._post(
+            "/",
+            self._gsi_payload(
+                round_phase="live",
+                round_num=4,
+                round_kills=2,
+                round_killhs=1,
+                weapons={
+                    "weapon_0": {"name": "weapon_knife_css", "state": "active"},
+                    "weapon_1": {"name": "weapon_usp_silencer", "state": "holstered", "ammo_clip": 12},
+                    "weapon_2": {"name": "weapon_awp", "state": "holstered", "ammo_clip": 4},
+                },
+            ),
+        )
+        time.sleep(0.15)
+        clips = sorted(p.name for p in self.clip_dir.glob("*.mp4"))
+        self.assertEqual(len(clips), 1)
+        self.assertIn("_R05_2K_1HS_awp-usps.mp4", clips[0])
+        self.assertNotIn("knife", clips[0])
+
+    def test_genuine_knife_kill_normalized_to_knife(self) -> None:
+        self.mod.MIN_KILLS_IN_ROUND = 1
+        self._post("/", self._gsi_payload(round_phase="freezetime", round_num=1, round_kills=0))
+        self._post(
+            "/",
+            self._gsi_payload(
+                round_phase="live",
+                round_num=1,
+                round_kills=0,
+                weapons={"weapon_0": {"name": "weapon_knife_karambit", "state": "active"}},
+            ),
+        )
+        self._post(
+            "/",
+            self._gsi_payload(
+                round_phase="live",
+                round_num=1,
+                round_kills=1,
+                round_killhs=0,
+                weapons={"weapon_0": {"name": "weapon_knife_karambit", "state": "active"}},
+            ),
+        )
+        time.sleep(0.15)
+        clips = sorted(p.name for p in self.clip_dir.glob("*.mp4"))
+        self.assertEqual(len(clips), 1)
+        self.assertIn("_R02_1K_knife.mp4", clips[0])
+
+    def test_spread_out_2k_3k_4k_keeps_2k_and_supersedes_3k(self) -> None:
+        self.mod.REPLAY_SECONDS = 0.6
+        self.mod.SUPERSEDE_MARGIN_SEC = 0.1
+        self.mod.POST_KILL_DELAY_SEC = 0.03
+
+        self._post("/", self._gsi_payload(round_phase="freezetime", round_num=2, round_kills=0))
+        self._post("/", self._gsi_payload(round_phase="live", round_num=2, round_kills=1))
+        time.sleep(0.35)
+        self._post("/", self._gsi_payload(round_phase="live", round_num=2, round_kills=2))
+        time.sleep(0.25)
+        self.assertEqual(len(list(self.clip_dir.glob("*.mp4"))), 1)
+
+        # Kill 3: Kill 1 is outside replay window -> 2K is preserved, 3K saved separately
+        self._post("/", self._gsi_payload(round_phase="live", round_num=2, round_kills=3))
+        time.sleep(0.08)
+        self.assertEqual(len(list(self.clip_dir.glob("*.mp4"))), 2)
+
+        # Kill 4 shortly after: 3K only covered Kill 2 & Kill 3 (still inside 4K's window) -> 4K supersedes 3K, keeps 2K
+        self._post("/", self._gsi_payload(round_phase="live", round_num=2, round_kills=4))
+        time.sleep(0.08)
+        clips = sorted(p.name for p in self.clip_dir.glob("*.mp4"))
+        self.assertEqual(len(clips), 2)
+        self.assertTrue(any("_R03_2K_" in name for name in clips))
+        self.assertFalse(any("_R03_3K_" in name for name in clips))
+        self.assertTrue(any("_R03_4K_" in name for name in clips))
+
+    def test_mvp_tags_existing_clip_in_place_and_saves_on_new_kill_or_1k_clutch(self) -> None:
+        # Case A: 1K clutch MVP (no prior clip) -> saves normal 1K_MVP clip via IPC
+        self._post("/", self._gsi_payload(round_phase="freezetime", round_num=0, round_kills=0, mvps=0))
+        self._post("/", self._gsi_payload(round_phase="live", round_num=0, round_kills=1, mvps=0))
+        self._post("/", self._gsi_payload(round_phase="over", round_num=1, round_kills=1, mvps=1, win_team="CT"))
+        time.sleep(0.15)
+        clips = sorted(p.name for p in self.clip_dir.glob("*.mp4"))
+        self.assertEqual(len(clips), 1)
+        self.assertIn("_R01_1K_MVP_", clips[0])
+
+        # Case B: 2K saved, then 3rd kill + MVP on round end -> saves new 3K_MVP clip via IPC
+        self._post("/", self._gsi_payload(round_phase="freezetime", round_num=1, round_kills=0, mvps=1))
+        self._post("/", self._gsi_payload(round_phase="live", round_num=1, round_kills=2, mvps=1))
+        time.sleep(0.15)
+        ipc_before = len(self.ipc_server.saved_requests)
+        self._post("/", self._gsi_payload(round_phase="over", round_num=2, round_kills=3, mvps=2, win_team="CT"))
+        time.sleep(0.15)
+        self.assertEqual(len(self.ipc_server.saved_requests), ipc_before + 1)
+        clips = sorted(p.name for p in self.clip_dir.glob("*.mp4"))
+        self.assertTrue(any("_R02_3K_MVP_" in name for name in clips))
+
+    def test_notifications_non_stacking_and_disableable(self) -> None:
+        self.notify_patch.stop()
+        with mock.patch.object(self.mod.subprocess, "run") as mock_run:
+            self.mod.NOTIFY_ENABLED = True
+            self.mod.NOTIFY_TIMEOUT_MS = 3000
+            self.mod._notify("Saved 2K on de_dust2 R01")
+            mock_run.assert_called_once()
+            cmd = mock_run.call_args[0][0]
+            self.assertIn("-t", cmd)
+            self.assertIn("3000", cmd)
+            self.assertIn("string:x-canonical-private-synchronous:cs2-autoclip", cmd)
+
+            mock_run.reset_mock()
+            self.mod.NOTIFY_ENABLED = False
+            self.mod._notify("Should not send")
+            mock_run.assert_not_called()
+        self.notify_patch.start()
 
 
 if __name__ == "__main__":

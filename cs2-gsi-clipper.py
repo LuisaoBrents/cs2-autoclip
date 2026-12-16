@@ -25,8 +25,11 @@ CLIP_DEATHMATCH = os.environ.get("CS2_AUTOCLIP_DM", "0") == "1"  # Set to "1" to
 CLIP_DEATHS = os.environ.get("CS2_AUTOCLIP_DEATHS", "0") == "1"  # Set to "1" to enable death clips
 CLIP_DEFUSES = os.environ.get("CS2_AUTOCLIP_DEFUSES", "0") == "1"  # Set to "1" to enable bomb defuse clips
 CLIP_CLUTCHES = os.environ.get("CS2_AUTOCLIP_CLUTCHES", "1") == "1"  # Set to "0" to disable alive MVP/clutch clips
+NOTIFY_ENABLED = os.environ.get("CS2_AUTOCLIP_NOTIFY", "1") == "1"
+NOTIFY_TIMEOUT_MS = int(os.environ.get("CS2_AUTOCLIP_NOTIFY_MS", "3000"))
 REPLAY_SECONDS = float(os.environ.get("CS2_AUTOCLIP_REPLAY_SEC", "30"))
 SUPERSEDE_MARGIN_SEC = 3.0  # Keep >=3s lead-in before first kill when superseding an earlier clip
+QUICK_SWITCH_WINDOW_SEC = 1.0  # Attribute quick-switch kills to recently fired/held gun
 IPC_SOCK = os.environ.get("CS2_AUTOCLIP_IPC_SOCK", "").strip() or None
 
 CLIP_DIR = Path(os.environ.get("CS2_AUTOCLIP_CLIP_DIR", str(Path.home() / "Videos" / "CS2-Clips")))
@@ -50,6 +53,7 @@ WEAPON_ALIASES = {
     "usp_silencer": "usps",
     "cz75a": "cz75",
 }
+NON_GUN_ACTIVE = {"knife", "c4"}
 
 
 def _parse_gsr_pid() -> int | None:
@@ -79,6 +83,7 @@ last_round_killhs = 0
 highlight_weapons: list[str] = []
 round_session_id = 0
 round_first_kill_ts: float | None = None
+round_kill_timestamps: list[float] = []
 round_death_clipped = False
 round_defuse_clipped = False
 round_mvp_clipped = False
@@ -97,6 +102,13 @@ dm_streak_weapons: list[str] = []
 dm_last_kill_ts = 0.0
 dm_session_id = 0
 dm_first_kill_ts: float | None = None
+dm_kill_timestamps: list[float] = []
+
+prev_weapon_ammo: dict[str, int] = {}
+last_fired_weapon = ""
+last_fired_ts = 0.0
+last_non_knife_weapon = ""
+last_non_knife_ts = 0.0
 
 last_saved_highlight: dict | None = None
 pending_timer: threading.Timer | None = None
@@ -117,21 +129,68 @@ def _sanitize_token(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]", "", value)
 
 
-def _extract_active_weapon(player: dict) -> str:
+def _normalize_weapon_name(raw_name: str) -> str:
+    short = raw_name.removeprefix("weapon_")
+    if short.startswith("knife") or short == "bayonet":
+        return "knife"
+    short = WEAPON_ALIASES.get(short, short)
+    return _sanitize_token(short)
+
+
+def _extract_weapon_snapshot(player: dict) -> tuple[str, dict[str, int]]:
     weapons = player.get("weapons")
     if not isinstance(weapons, dict):
-        return ""
+        return "", {}
+    active_weapon = ""
+    ammo_by_weapon: dict[str, int] = {}
     for weapon in weapons.values():
         if not isinstance(weapon, dict):
             continue
+        raw_name = weapon.get("name", "")
+        if not isinstance(raw_name, str) or not raw_name:
+            continue
+        name = _normalize_weapon_name(raw_name)
+        if not name:
+            continue
         if weapon.get("state") == "active":
-            raw_name = weapon.get("name", "")
-            if not isinstance(raw_name, str):
-                return ""
-            short = raw_name.removeprefix("weapon_")
-            short = WEAPON_ALIASES.get(short, short)
-            return _sanitize_token(short)
-    return ""
+            active_weapon = name
+        ammo_clip = weapon.get("ammo_clip")
+        if isinstance(ammo_clip, int):
+            ammo_by_weapon[name] = ammo_clip
+    return active_weapon, ammo_by_weapon
+
+
+def _extract_active_weapon(player: dict) -> str:
+    return _extract_weapon_snapshot(player)[0]
+
+
+def _resolve_kill_weapon(active_weapon: str, fired_this_tick: str, hs_delta: int, now: float) -> str:
+    """Resolve the weapon responsible for a kill, accounting for quick-switching."""
+    if fired_this_tick:
+        return fired_this_tick
+    if active_weapon and active_weapon not in NON_GUN_ACTIVE:
+        return active_weapon
+    if (
+        last_fired_weapon
+        and (now - last_fired_ts) <= QUICK_SWITCH_WINDOW_SEC
+        and (last_fired_ts >= last_non_knife_ts or last_fired_weapon == last_non_knife_weapon)
+    ):
+        return last_fired_weapon
+    if active_weapon == "knife" and hs_delta > 0 and last_non_knife_weapon:
+        return last_non_knife_weapon
+    if active_weapon == "knife" and last_non_knife_weapon and (now - last_non_knife_ts) <= 0.6:
+        return last_non_knife_weapon
+    return active_weapon
+
+
+def _reset_weapon_tracking() -> None:
+    global prev_weapon_ammo, last_fired_weapon, last_fired_ts
+    global last_non_knife_weapon, last_non_knife_ts
+    prev_weapon_ammo = {}
+    last_fired_weapon = ""
+    last_fired_ts = 0.0
+    last_non_knife_weapon = ""
+    last_non_knife_ts = 0.0
 
 
 def _compute_round_num(map_info: dict, round_info: dict) -> int | None:
@@ -145,12 +204,13 @@ def _compute_round_num(map_info: dict, round_info: dict) -> int | None:
 
 def _reset_round_tracking() -> None:
     global last_round_kills, last_round_killhs, highlight_weapons
-    global session_seq, round_session_id, round_first_kill_ts
+    global session_seq, round_session_id, round_first_kill_ts, round_kill_timestamps
     global round_death_clipped, round_defuse_clipped, round_mvp_clipped
     global round_bomb_defused_base_score, round_bomb_defused_base_mvps
     session_seq += 1
     round_session_id = session_seq
     round_first_kill_ts = None
+    round_kill_timestamps = []
     last_round_kills = 0
     last_round_killhs = 0
     highlight_weapons = []
@@ -159,6 +219,7 @@ def _reset_round_tracking() -> None:
     round_mvp_clipped = False
     round_bomb_defused_base_score = None
     round_bomb_defused_base_mvps = None
+    _reset_weapon_tracking()
 
 
 def _reset_match_baselines() -> None:
@@ -169,18 +230,21 @@ def _reset_match_baselines() -> None:
     last_match_score = None
     prev_health = None
     prev_round_bomb = None
+    _reset_weapon_tracking()
 
 
 def _reset_dm_streak() -> None:
     global dm_streak_kills, dm_streak_hs, dm_streak_weapons, dm_last_kill_ts
-    global session_seq, dm_session_id, dm_first_kill_ts
+    global session_seq, dm_session_id, dm_first_kill_ts, dm_kill_timestamps
     session_seq += 1
     dm_session_id = session_seq
     dm_first_kill_ts = None
+    dm_kill_timestamps = []
     dm_streak_kills = 0
     dm_streak_hs = 0
     dm_streak_weapons = []
     dm_last_kill_ts = 0.0
+    _reset_weapon_tracking()
 
 
 _reset_round_tracking()
@@ -341,6 +405,27 @@ def _format_notification(meta: dict) -> str:
     return f"Saved {label}{location}"
 
 
+def _notify(summary: str) -> None:
+    if not NOTIFY_ENABLED:
+        return
+    try:
+        subprocess.run(
+            [
+                "notify-send",
+                "-a",
+                "CS2 AutoClip",
+                "-t",
+                str(max(500, NOTIFY_TIMEOUT_MS)),
+                "-h",
+                "string:x-canonical-private-synchronous:cs2-autoclip",
+                summary,
+            ],
+            check=False,
+        )
+    except FileNotFoundError:
+        pass
+
+
 def save_replay(meta: dict) -> None:
     """Save replay buffer via IPC (renaming with metadata) or SIGUSR1 fallback."""
     global pending_timer, last_saved_highlight
@@ -350,6 +435,32 @@ def save_replay(meta: dict) -> None:
                 pending_timer = None
 
     with save_lock:
+        event = meta.get("event")
+        kills = int(meta.get("kills", 0))
+        session_id = meta.get("session_id")
+        if (
+            event == "MVP"
+            and not meta.get("manual")
+            and last_saved_highlight is not None
+            and last_saved_highlight["session_id"] == session_id
+            and last_saved_highlight["kills"] == kills
+            and kills >= MIN_KILLS_IN_ROUND
+            and last_saved_highlight.get("event") is None
+            and last_saved_highlight["path"].is_file()
+        ):
+            old_path = last_saved_highlight["path"]
+            dest_path = _build_clip_filename(old_path, meta)
+            try:
+                os.replace(old_path, dest_path)
+                last_saved_highlight["path"] = dest_path
+                last_saved_highlight["event"] = "MVP"
+                summary = _format_notification(meta)
+                _notify(summary)
+                _log(f"Tagged existing clip {old_path.name} -> {dest_path.name}")
+                return
+            except OSError as exc:
+                _log(f"In-place MVP rename failed ({exc}); saving new clip")
+
         saved_path = _save_via_ipc()
         final_name: str | None = None
         final_path: Path | None = None
@@ -364,7 +475,6 @@ def save_replay(meta: dict) -> None:
                 final_path = saved_path
                 final_name = saved_path.name
 
-            event = meta.get("event")
             if (
                 not meta.get("manual")
                 and event != "DEATH"
@@ -372,16 +482,23 @@ def save_replay(meta: dict) -> None:
                 and final_path.is_file()
                 and final_path.stat().st_size > 0
             ):
-                kills = int(meta.get("kills", 0))
+                save_ts = time.monotonic()
                 first_kill_ts = meta.get("first_kill_ts")
-                session_id = meta.get("session_id")
+                kill_timestamps = meta.get("kill_timestamps") or []
+                covered_ts = [ts for ts in kill_timestamps if ts >= save_ts - REPLAY_SECONDS]
+                covered_first_kill_ts = min(covered_ts) if covered_ts else first_kill_ts
                 max_span = max(0.0, REPLAY_SECONDS - SUPERSEDE_MARGIN_SEC)
+                prev_earliest_ts = (
+                    last_saved_highlight.get("covered_first_kill_ts")
+                    if last_saved_highlight is not None
+                    else None
+                )
                 can_supersede = (
                     last_saved_highlight is not None
                     and last_saved_highlight["session_id"] == session_id
                     and last_saved_highlight["path"] != final_path
-                    and first_kill_ts is not None
-                    and (time.monotonic() - first_kill_ts) <= max_span
+                    and prev_earliest_ts is not None
+                    and (save_ts - prev_earliest_ts) <= max_span
                     and (
                         kills > last_saved_highlight["kills"]
                         or (
@@ -404,6 +521,7 @@ def save_replay(meta: dict) -> None:
                     "path": final_path,
                     "kills": kills,
                     "event": event,
+                    "covered_first_kill_ts": covered_first_kill_ts,
                 }
         else:
             _trigger_gsr_signal()
@@ -411,10 +529,7 @@ def save_replay(meta: dict) -> None:
         _prune_old_clips(keep_path=final_path)
 
     summary = _format_notification(meta)
-    try:
-        subprocess.run(["notify-send", "-a", "CS2 AutoClip", summary], check=False)
-    except FileNotFoundError:
-        pass
+    _notify(summary)
     if final_name:
         _log(f"{summary} -> {final_name}")
     else:
@@ -443,6 +558,8 @@ class GSIHandler(BaseHTTPRequestHandler):
         global last_match_deaths, last_match_mvps, last_match_score
         global prev_health, prev_round_bomb
         global dm_streak_kills, dm_streak_hs, dm_last_kill_ts, dm_first_kill_ts
+        global prev_weapon_ammo, last_fired_weapon, last_fired_ts
+        global last_non_knife_weapon, last_non_knife_ts
 
         try:
             length = max(0, int(self.headers.get("Content-Length", 0)))
@@ -509,7 +626,7 @@ class GSIHandler(BaseHTTPRequestHandler):
         match_mvps = match_stats.get("mvps") if isinstance(match_stats.get("mvps"), int) else None
         match_score = match_stats.get("score") if isinstance(match_stats.get("score"), int) else None
 
-        active_weapon = _extract_active_weapon(player)
+        active_weapon, ammo_by_weapon = _extract_weapon_snapshot(player)
         now = time.monotonic()
 
         with state_lock:
@@ -528,6 +645,19 @@ class GSIHandler(BaseHTTPRequestHandler):
                 _reset_dm_streak()
                 _reset_match_baselines()
                 return
+
+            fired_weapons = [
+                w for w, ammo in ammo_by_weapon.items()
+                if w in prev_weapon_ammo and ammo < prev_weapon_ammo[w]
+            ]
+            fired_this_tick = active_weapon if active_weapon in fired_weapons else (fired_weapons[0] if fired_weapons else "")
+            if fired_this_tick:
+                last_fired_weapon = fired_this_tick
+                last_fired_ts = now
+            prev_weapon_ammo = ammo_by_weapon
+            if active_weapon and active_weapon not in NON_GUN_ACTIVE:
+                last_non_knife_weapon = active_weapon
+                last_non_knife_ts = now
 
             is_dm = current_map_mode == "deathmatch"
             if is_dm:
@@ -551,8 +681,11 @@ class GSIHandler(BaseHTTPRequestHandler):
                         dm_first_kill_ts = now
                     dm_streak_kills += delta
                     dm_streak_hs += hs_delta
-                    if active_weapon and active_weapon not in dm_streak_weapons:
-                        dm_streak_weapons.append(active_weapon)
+                    kill_weapon = _resolve_kill_weapon(active_weapon, fired_this_tick, hs_delta, now)
+                    if kill_weapon and kill_weapon not in dm_streak_weapons:
+                        dm_streak_weapons.append(kill_weapon)
+                    for _ in range(delta):
+                        dm_kill_timestamps.append(now)
                     dm_last_kill_ts = now
                     last_round_kills = round_kills
                     last_round_killhs = round_killhs
@@ -563,6 +696,7 @@ class GSIHandler(BaseHTTPRequestHandler):
                                 "is_dm": True,
                                 "session_id": dm_session_id,
                                 "first_kill_ts": dm_first_kill_ts,
+                                "kill_timestamps": list(dm_kill_timestamps),
                                 "map_name": current_map_name,
                                 "round_num": None,
                                 "kills": dm_streak_kills,
@@ -578,10 +712,15 @@ class GSIHandler(BaseHTTPRequestHandler):
                 else:
                     # 1. Kill tracking (runs before death/defuse/clutch checks)
                     if round_kills > last_round_kills:
+                        delta = round_kills - last_round_kills
+                        hs_delta = max(0, round_killhs - last_round_killhs)
                         if round_first_kill_ts is None:
                             round_first_kill_ts = now
-                        if active_weapon and active_weapon not in highlight_weapons:
-                            highlight_weapons.append(active_weapon)
+                        kill_weapon = _resolve_kill_weapon(active_weapon, fired_this_tick, hs_delta, now)
+                        if kill_weapon and kill_weapon not in highlight_weapons:
+                            highlight_weapons.append(kill_weapon)
+                        for _ in range(delta):
+                            round_kill_timestamps.append(now)
                         last_round_kills = round_kills
                         last_round_killhs = round_killhs
                         if round_kills >= MIN_KILLS_IN_ROUND:
@@ -591,6 +730,7 @@ class GSIHandler(BaseHTTPRequestHandler):
                                     "is_dm": False,
                                     "session_id": round_session_id,
                                     "first_kill_ts": round_first_kill_ts,
+                                    "kill_timestamps": list(round_kill_timestamps),
                                     "map_name": current_map_name,
                                     "round_num": current_round_num,
                                     "kills": round_kills,
@@ -658,6 +798,7 @@ class GSIHandler(BaseHTTPRequestHandler):
                                     "event": "DEFUSE",
                                     "session_id": round_session_id,
                                     "first_kill_ts": round_first_kill_ts or now,
+                                    "kill_timestamps": list(round_kill_timestamps),
                                     "map_name": current_map_name,
                                     "round_num": current_round_num,
                                     "kills": last_round_kills,
@@ -688,6 +829,7 @@ class GSIHandler(BaseHTTPRequestHandler):
                                 "event": "MVP",
                                 "session_id": round_session_id,
                                 "first_kill_ts": round_first_kill_ts or now,
+                                "kill_timestamps": list(round_kill_timestamps),
                                 "map_name": current_map_name,
                                 "round_num": current_round_num,
                                 "kills": last_round_kills,
